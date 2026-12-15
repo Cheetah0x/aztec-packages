@@ -414,6 +414,28 @@ namespace bb::scalar_multiplication {
 
 [[nodiscard]] bool use_legacy_msm() noexcept;
 
+/**
+ * Hardware outside barretenberg, such as a GPU, that computes the leading part of a BN254 commitment
+ * MSM while the CPU computes the rest. Only `pippenger_unsafe` and `MSM::batch_multi_scalar_mul`
+ * without edge cases use it: the commitment key's MSMs over the SRS.
+ */
+struct Bn254MsmOffload {
+    struct Job {
+        const curve::BN254::ScalarField* scalars;
+        size_t point_offset; // the index of the point that scalars[0] multiplies
+        size_t size;
+    };
+    /** How many leading scalars of an MSM the offload takes. 0 leaves it all to the CPU. */
+    size_t (*share)(const curve::BN254::ScalarField* scalars, size_t size);
+    /** Starts the jobs over `points` and copies their scalars. nullptr when it cannot take them. */
+    void* (*submit)(const curve::BN254::AffineElement* points, size_t num_points, const Job* jobs, size_t num_jobs);
+    /** Waits for a submit's jobs, writes one sum per job and frees the handle. false when they failed. */
+    bool (*wait)(void* handle, curve::BN254::Element* sums);
+};
+
+/** Installs `offload` for later BN254 MSMs, or removes it with nullptr. It must outlive its use. */
+void set_bn254_msm_offload(const Bn254MsmOffload* offload) noexcept;
+
 // `dedup_info` (and the per-poly entries of `dedup_infos`) encode the MSM dedup pre-pass hint:
 //   0  = off (no dedup);
 //   1  = hinted, no estimate (the poly is known to have duplicates, but no count is available);

@@ -20,6 +20,9 @@
 #include "barretenberg/common/mem.hpp"
 #include "barretenberg/numeric/bitop/get_msb.hpp"
 
+#include <atomic>
+#include <type_traits>
+
 namespace bb::scalar_multiplication::legacy {
 
 // Naive double-and-add fallback for small inputs (< PIPPENGER_THRESHOLD points).
@@ -656,6 +659,15 @@ bool use_legacy_msm() noexcept
     return legacy_selected;
 }
 
+namespace {
+std::atomic<const Bn254MsmOffload*> bn254_msm_offload{ nullptr };
+} // namespace
+
+void set_bn254_msm_offload(const Bn254MsmOffload* offload) noexcept
+{
+    bn254_msm_offload.store(offload, std::memory_order_release);
+}
+
 template <typename Curve>
 typename Curve::Element pippenger(PolynomialSpan<const typename Curve::ScalarField> scalars,
                                   std::span<const typename Curve::AffineElement> points,
@@ -675,6 +687,24 @@ typename Curve::Element pippenger_unsafe(PolynomialSpan<const typename Curve::Sc
 {
     if (use_legacy_msm()) {
         return legacy::pippenger_unsafe<Curve>(scalars, points);
+    }
+    if constexpr (std::is_same_v<Curve, curve::BN254>) {
+        // The offload sums the leading scalars while the CPU sums the rest.
+        using Span = PolynomialSpan<const typename Curve::ScalarField>;
+        const Bn254MsmOffload* offload = bn254_msm_offload.load(std::memory_order_acquire);
+        const size_t head =
+            offload == nullptr ? 0 : std::min(offload->share(scalars.span.data(), scalars.size()), scalars.size());
+        const Bn254MsmOffload::Job job{ scalars.span.data(), scalars.start_index, head };
+        void* handle = head == 0 ? nullptr : offload->submit(points.data(), points.size(), &job, 1);
+        if (handle != nullptr) {
+            const auto rest = pippenger_unsafe_fast<Curve>(
+                Span(scalars.start_index + head, scalars.span.subspan(head)), points, dedup_info);
+            typename Curve::Element sum;
+            if (!offload->wait(handle, &sum)) {
+                sum = pippenger_unsafe_fast<Curve>(Span(scalars.start_index, scalars.span.first(head)), points);
+            }
+            return sum + rest;
+        }
     }
     return pippenger_unsafe_fast<Curve>(scalars, points, dedup_info);
 }
@@ -710,6 +740,42 @@ std::vector<typename Curve::AffineElement> MSM<Curve>::batch_multi_scalar_mul(
             legacy_scalars.push_back(scalars[i].span);
         }
         return legacy::MSM<Curve>::batch_multi_scalar_mul(legacy_points, legacy_scalars, handle_edge_cases);
+    }
+    if constexpr (std::is_same_v<Curve, curve::BN254>) {
+        // The offload sums each MSM's leading scalars while the CPU sums the rest.
+        const Bn254MsmOffload* offload =
+            handle_edge_cases ? nullptr : bn254_msm_offload.load(std::memory_order_acquire);
+        std::vector<Bn254MsmOffload::Job> jobs;
+        std::vector<size_t> owners;
+        std::vector<PolynomialSpan<ScalarField>> rest(scalars.begin(), scalars.end());
+        for (size_t i = 0; offload != nullptr && i < scalars.size(); ++i) {
+            const size_t head = std::min(offload->share(scalars[i].span.data(), scalars[i].size()), scalars[i].size());
+            if (head > 0) {
+                jobs.push_back({ scalars[i].span.data(), scalars[i].start_index, head });
+                owners.push_back(i);
+                rest[i] = PolynomialSpan<ScalarField>(scalars[i].start_index + head, scalars[i].span.subspan(head));
+            }
+        }
+        void* handle = jobs.empty() ? nullptr : offload->submit(points.data(), points.size(), jobs.data(), jobs.size());
+        if (handle != nullptr) {
+            auto results = MSM_fast<Curve>::batch_multi_scalar_mul(points, rest, handle_edge_cases, dedup_infos);
+            std::vector<Element> sums(jobs.size());
+            if (!offload->wait(handle, sums.data())) {
+                std::vector<PolynomialSpan<ScalarField>> heads;
+                for (const auto& job : jobs) {
+                    heads.emplace_back(job.point_offset,
+                                       std::span<ScalarField>(const_cast<ScalarField*>(job.scalars), job.size));
+                }
+                const auto head_results = MSM_fast<Curve>::batch_multi_scalar_mul(points, heads, handle_edge_cases);
+                for (size_t j = 0; j < jobs.size(); ++j) {
+                    sums[j] = Element(head_results[j]);
+                }
+            }
+            for (size_t j = 0; j < jobs.size(); ++j) {
+                results[owners[j]] = AffineElement(Element(results[owners[j]]) + sums[j]);
+            }
+            return results;
+        }
     }
     return MSM_fast<Curve>::batch_multi_scalar_mul(points, scalars, handle_edge_cases, dedup_infos);
 }
